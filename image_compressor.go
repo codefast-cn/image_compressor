@@ -26,6 +26,31 @@ type CompressOptions struct {
 	KeepAspect bool
 }
 
+// 支持的图片格式
+var supportedFormats = map[string]bool{
+	".jpg":  true,
+	".jpeg": true,
+	".png":  true,
+	".gif":  true,
+	".bmp":  true,
+	".webp": true,
+	".heic": true,
+	".jfif": true,
+}
+
+// 可压缩的格式（Go标准库支持）
+var compressibleFormats = map[string]bool{
+	".jpg":  true,
+	".jpeg": true,
+	".png":  true,
+}
+
+// 需要外部工具处理的格式
+var externalToolFormats = map[string]bool{
+	".heic": true,
+	".jfif": true,
+}
+
 func main() {
 	// 命令行参数
 	inputPath := flag.String("input", "", "输入图片路径或目录")
@@ -49,6 +74,10 @@ func main() {
 		fmt.Println("  -height <像素>     最大高度 (0=保持原尺寸)")
 		fmt.Println("  -format <格式>     输出格式: jpeg, png, auto, original (默认: auto)")
 		fmt.Println("  -keep-aspect      保持宽高比 (默认: true)")
+		fmt.Println("")
+		fmt.Println("支持的格式:")
+		fmt.Println("  可压缩: JPG, JPEG, PNG")
+		fmt.Println("  保持原格式: GIF, BMP, WebP, HEIC, JFIF")
 		fmt.Println("")
 		fmt.Println("示例:")
 		fmt.Println("  ./image_compressor -input ./images -quality 70 -width 1920")
@@ -84,7 +113,7 @@ func main() {
 		}
 	}
 
-	fmt.Println("图片压缩完成!")
+	fmt.Println("图片处理完成!")
 }
 
 func processDirectory(dirPath string, options *CompressOptions) error {
@@ -112,6 +141,11 @@ func processDirectory(dirPath string, options *CompressOptions) error {
 			return nil
 		}
 
+		// 忽略隐藏文件
+		if strings.HasPrefix(filepath.Base(path), ".") {
+			return nil
+		}
+
 		// 检查是否为图片文件
 		if isImageFile(path) {
 			// 计算相对路径
@@ -129,11 +163,9 @@ func processDirectory(dirPath string, options *CompressOptions) error {
 				return fmt.Errorf("创建输出目录失败: %v", err)
 			}
 
-			// 压缩图片
-			if err := compressImage(path, outputPath, options); err != nil {
-				log.Printf("压缩图片失败 %s: %v", path, err)
-			} else {
-				fmt.Printf("已压缩: %s -> %s\n", path, outputPath)
+			// 处理图片
+			if err := processImage(path, outputPath, options); err != nil {
+				log.Printf("处理图片失败 %s: %v", path, err)
 			}
 		}
 
@@ -168,7 +200,120 @@ func processSingleFile(filePath string, options *CompressOptions) error {
 	outputExt := "." + outputFormat
 	outputPath := filepath.Join(options.OutputDir, nameWithoutExt+"_compressed"+outputExt)
 
-	return compressImage(filePath, outputPath, options)
+	return processImage(filePath, outputPath, options)
+}
+
+func processImage(inputPath, outputPath string, options *CompressOptions) error {
+	ext := strings.ToLower(filepath.Ext(inputPath))
+
+	// 检查是否为可压缩格式
+	if !compressibleFormats[ext] && !externalToolFormats[ext] {
+		// 不可压缩的格式，直接复制
+		log.Printf("格式 %s 不支持压缩，复制原文件: %s", ext, inputPath)
+		if err := copyFile(inputPath, outputPath); err != nil {
+			return fmt.Errorf("复制文件失败: %v", err)
+		}
+		fmt.Printf("已复制: %s -> %s (格式不支持压缩)\n", inputPath, outputPath)
+		return nil
+	}
+
+	// 对于HEIC和JFIF格式，尝试使用外部工具转换
+	if externalToolFormats[ext] {
+		if err := convertWithExternalTools(inputPath, outputPath, options); err != nil {
+			log.Printf("外部工具转换失败 %s: %v，复制原文件", inputPath, err)
+			if err := copyFile(inputPath, outputPath); err != nil {
+				return fmt.Errorf("复制文件失败: %v", err)
+			}
+			fmt.Printf("已复制: %s -> %s (转换失败)\n", inputPath, outputPath)
+			return nil
+		}
+		fmt.Printf("已转换: %s -> %s\n", inputPath, outputPath)
+		return nil
+	}
+
+	// 尝试压缩图片
+	if err := compressImage(inputPath, outputPath, options); err != nil {
+		log.Printf("压缩失败 %s: %v，尝试复制原文件", inputPath, err)
+
+		// 压缩失败，复制原文件
+		if err := copyFile(inputPath, outputPath); err != nil {
+			return fmt.Errorf("复制文件失败: %v", err)
+		}
+		fmt.Printf("已复制: %s -> %s (压缩失败)\n", inputPath, outputPath)
+		return nil
+	}
+
+	fmt.Printf("已压缩: %s -> %s\n", inputPath, outputPath)
+	return nil
+}
+
+// convertWithExternalTools 使用外部工具转换特殊格式
+func convertWithExternalTools(inputPath, outputPath string, options *CompressOptions) error {
+	ext := strings.ToLower(filepath.Ext(inputPath))
+
+	switch ext {
+	case ".heic":
+		return convertHEIC(inputPath, outputPath, options)
+	case ".jfif":
+		return convertJFIF(inputPath, outputPath, options)
+	default:
+		return fmt.Errorf("不支持转换的格式: %s", ext)
+	}
+}
+
+// convertHEIC 转换HEIC格式
+func convertHEIC(inputPath, outputPath string, options *CompressOptions) error {
+	// 保持原始HEIC格式，尝试使用外部工具进行无损优化
+	if commandExists("heif-convert") {
+		// 保持HEIC格式，尝试优化
+		cmd := exec.Command("heif-convert", "--quality", "80", inputPath, outputPath)
+		if err := cmd.Run(); err == nil {
+			return nil
+		}
+		log.Printf("heif-convert优化失败")
+	}
+
+	// 尝试使用ImageMagick保持HEIC格式
+	if commandExists("convert") {
+		// 保持HEIC格式，尝试优化
+		cmd := exec.Command("convert", inputPath, "-quality", "80", outputPath)
+		if err := cmd.Run(); err == nil {
+			return nil
+		}
+		log.Printf("ImageMagick优化失败")
+	}
+
+	// 尝试使用sips (macOS内置工具)保持HEIC格式
+	if commandExists("sips") {
+		// 保持HEIC格式，尝试优化
+		cmd := exec.Command("sips", "-s", "format", "heic", inputPath, "--out", outputPath)
+		if err := cmd.Run(); err == nil {
+			return nil
+		}
+		log.Printf("sips优化失败")
+	}
+
+	return fmt.Errorf("没有可用的HEIC优化工具，请安装heif-convert、ImageMagick或使用macOS的sips")
+}
+
+// convertJFIF 转换JFIF格式
+func convertJFIF(inputPath, outputPath string, options *CompressOptions) error {
+	// JFIF本质上是JPEG格式，尝试直接解码和压缩
+	if err := compressImage(inputPath, outputPath, options); err == nil {
+		return nil
+	}
+
+	// 如果解码失败，尝试使用ImageMagick保持JFIF格式
+	if commandExists("convert") {
+		// 保持JFIF格式，尝试优化
+		cmd := exec.Command("convert", inputPath, "-quality", "80", outputPath)
+		if err := cmd.Run(); err == nil {
+			return nil
+		}
+		log.Printf("ImageMagick优化失败")
+	}
+
+	return fmt.Errorf("JFIF格式优化失败")
 }
 
 func compressImage(inputPath, outputPath string, options *CompressOptions) error {
@@ -206,7 +351,7 @@ func compressImage(inputPath, outputPath string, options *CompressOptions) error
 		outputFormat = getOriginalFormat(inputPath)
 	}
 
-	// 编码并保存
+	// 编码并保存，保持原始格式
 	switch outputFormat {
 	case "jpeg", "jpg":
 		return jpeg.Encode(outputFile, img, &jpeg.Options{Quality: options.Quality})
@@ -217,7 +362,15 @@ func compressImage(inputPath, outputPath string, options *CompressOptions) error
 			return encoder.Encode(outputFile, img)
 		}
 		return nil
-
+	case "gif":
+		// GIF格式暂时不支持压缩，复制原文件
+		return fmt.Errorf("GIF格式暂不支持压缩")
+	case "bmp":
+		// 保持BMP格式
+		return fmt.Errorf("BMP格式暂不支持压缩")
+	case "webp":
+		// 保持WebP格式
+		return fmt.Errorf("WebP格式暂不支持压缩")
 	default:
 		return fmt.Errorf("不支持的输出格式: %s", outputFormat)
 	}
@@ -445,13 +598,5 @@ func getOutputFormat(inputPath string, options *CompressOptions) string {
 
 func isImageFile(path string) bool {
 	ext := strings.ToLower(filepath.Ext(path))
-	imageExts := map[string]bool{
-		".jpg":  true,
-		".jpeg": true,
-		".png":  true,
-		".gif":  true,
-		".bmp":  true,
-		".webp": true,
-	}
-	return imageExts[ext]
+	return supportedFormats[ext]
 }
